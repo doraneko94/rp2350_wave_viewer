@@ -1,57 +1,12 @@
+pub mod args;
+pub mod data;
+pub mod decode;
+pub mod filter;
+pub mod params;
+pub mod reader;
+pub mod viewer;
+
 use anyhow::{bail, Context, Result};
-use std::collections::VecDeque;
-use std::io::Read;
-use std::sync::{mpsc, Arc};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
-
-#[inline(always)]
-pub fn unpack_3bytes_to_2x12bits(b0: u8, b1: u8, b2: u8) -> (u16, u16) {
-    let s0 = (b0 as u16) | (((b1 as u16) & 0x0F) << 8);
-    let s1 = (((b1 as u16) >> 4) & 0x0F) | ((b2 as u16) << 4);
-    (s0, s1)
-}
-
-/// Estimate phase (0/1/2) for 3-byte framing using smoothness heuristic.
-/// Works well for non-white signals. For pure noise, it may be ambiguous.
-pub fn estimate_phase(buf: &VecDeque<u8>) -> Option<usize> {
-    if buf.len() < 3 * 512 + 2 {
-        return None;
-    }
-
-    const PAIRS: usize = 512;
-    let mut best_phase = 0usize;
-    let mut best_score: u64 = u64::MAX;
-
-    for phase in 0..3 {
-        let mut i = phase;
-        let mut prev: Option<u16> = None;
-        let mut score: u64 = 0;
-
-        for _ in 0..PAIRS {
-            let b0 = buf[i];
-            let b1 = buf[i + 1];
-            let b2 = buf[i + 2];
-            let (s0, s1) = unpack_3bytes_to_2x12bits(b0, b1, b2);
-
-            if let Some(p) = prev {
-                score += (s0 as i32 - p as i32).abs() as u64;
-            }
-            score += (s1 as i32 - s0 as i32).abs() as u64;
-            prev = Some(s1);
-
-            i += 3;
-        }
-
-        if score < best_score {
-            best_score = score;
-            best_phase = phase;
-        }
-    }
-
-    Some(best_phase)
-}
 
 /// Check that serial port exists (nice error)
 pub fn ensure_port_exists(port: &str) -> Result<()> {
@@ -63,6 +18,15 @@ pub fn ensure_port_exists(port: &str) -> Result<()> {
     }
     Ok(())
 }
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::decode::{estimate_phase, unpack_3bytes_to_2x12bits};
 
 /// Spawn a reader thread that:
 /// - reads CDC bytes

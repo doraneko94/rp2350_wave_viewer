@@ -9,6 +9,7 @@ clap = { version = "4.5.53", features = ["derive"] }
 eframe = "0.33.3"
 egui = "0.33.3"
 egui_plot = "0.34.0"
+num-traits = "0.2.19"
 serialport = "4.8.1"
 
 [[bin]]
