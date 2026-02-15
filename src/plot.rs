@@ -6,7 +6,8 @@ use rp2350_wave_viewer::decode::{Pack2In3BitsDecoder, READ_BUF_SIZE};
 use rp2350_wave_viewer::filter::DecimationFilter;
 use rp2350_wave_viewer::params::ParamsBuilder;
 use rp2350_wave_viewer::reader::spawn_reader;
-use rp2350_wave_viewer::viewer::ViewerApp;
+use rp2350_wave_viewer::viewer::ViewerAxisY;
+use rp2350_wave_viewer::viewer::plot::PlotApp;
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -17,6 +18,7 @@ fn main() -> Result<()> {
     let params_clone = params.clone();
     let filter = DecimationFilter::new();
     let decoder = Pack2In3BitsDecoder::new(filter);
+    let y_axis = ViewerAxisY::new_with_autoscale();
 
     let rx = spawn_reader(
         decoder,
@@ -26,7 +28,7 @@ fn main() -> Result<()> {
     )?;
     
     let native_options = eframe::NativeOptions::default();
-    let app: ViewerApp<u16> = ViewerApp::new(rx, params);
+    let app: PlotApp<u16> = PlotApp::new(rx, params, y_axis);
     eframe::run_native(
         "RP2350 ADC Viewer", 
         native_options, 

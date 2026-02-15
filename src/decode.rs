@@ -9,6 +9,7 @@ use crate::args::Args;
 use crate::data::Data;
 use crate::filter::Filter;
 use crate::params::ArcParams;
+use crate::speed::SpeedMeter;
 
 pub const READ_BUF_SIZE: usize = 32768;
 
@@ -66,34 +67,6 @@ pub trait Decoder<F, TO: Data>: Send {
                 _ => {}
             }
 
-            /*if phase.is_none() {
-                if let Some(p) = estimate_phase(&keep_buf) {
-                    phase = Some(p);
-                    for _ in 0..p {
-                        keep_buf.pop_front();
-                    }
-                } else {
-                    continue;
-                }
-            }
-
-            while keep_buf.len() >= 3 {
-                let b0 = keep_buf.pop_front().unwrap();
-                let b1 = keep_buf.pop_front().unwrap();
-                let b2 = keep_buf.pop_front().unwrap();
-
-                let (s0, s1) = unpack_3bytes_to_2x12bits(b0, b1, b2);
-
-                for v in [s0, s1] {
-                    if decimation_count >= params.param0.load(Ordering::Relaxed) {
-                        decimation_count = 0;
-                        write_buf.push(TO::from_u16(v).unwrap());
-                    } else {
-                        decimation_count += 1;
-                    }
-                }
-            }*/
-
             if write_buf.len() >= 8192 || last_flush.elapsed() >= Duration::from_millis(8) {
                 if !write_buf.is_empty() {
                     if tx.send(std::mem::take(&mut write_buf)).is_err() {
@@ -108,18 +81,50 @@ pub trait Decoder<F, TO: Data>: Send {
     }
 }
 
+pub struct LsbBitsDecoder<F> {
+    filter: F,
+    speed_meter: SpeedMeter,
+}
+
+impl<F> LsbBitsDecoder<F> {
+    pub fn new(filter: F) -> Self {
+        let speed_meter = SpeedMeter::new(8, 1);
+        Self { filter, speed_meter, }
+    }
+}
+
+impl<F: Filter<u8, TO>, TO: Data> Decoder<F, TO> for LsbBitsDecoder<F> {
+    fn reader(
+        &mut self,
+        read_buf: &[u8],
+        write_buf: &mut Vec<TO>,
+        params: ArcParams
+    ) -> Result<()> {
+        self.speed_meter.run(read_buf.len(), params.clone());
+
+        for &b in read_buf {
+            for i in 0..8 {
+                if let Some(out) = self.filter.run((b >> i) & 1, params.clone()) {
+                    write_buf.push(out);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Pack2In3BitsDecoder<F> {
     filter: F,
-    time: Instant,
+    speed_meter: SpeedMeter,
     phase: Option<usize>,
     keep_queue: VecDeque<u8>,
 }
 
 impl<F> Pack2In3BitsDecoder<F> {
     pub fn new(filter: F) -> Self {
-        let time = Instant::now();
+        let speed_meter = SpeedMeter::new(2, 3);
         let keep_queue = VecDeque::with_capacity(32_768);
-        Self { filter, time, phase: None, keep_queue, }
+        Self { filter, speed_meter, phase: None, keep_queue, }
     }
 }
 
@@ -143,10 +148,7 @@ impl<F: Filter<u16, TO>, TO: Data> Decoder<F, TO> for Pack2In3BitsDecoder<F> {
             }
         }
 
-        let now = Instant::now();
-        let speed_f = read_buf.len() as f64 * 2.0 / 3.0 / (now - self.time).as_secs_f64();
-        params.speed.store(speed_f.min(usize::MAX as f64) as usize, Ordering::Relaxed);
-        self.time = now;
+        self.speed_meter.run(read_buf.len(), params.clone());
 
         while self.keep_queue.len() >= 3 {
             let b0 = self.keep_queue.pop_front().unwrap();
@@ -164,8 +166,6 @@ impl<F: Filter<u16, TO>, TO: Data> Decoder<F, TO> for Pack2In3BitsDecoder<F> {
         Ok(())
     }
 }
-
-
 
 #[inline(always)]
 pub fn unpack_3bytes_to_2x12bits(b0: u8, b1: u8, b2: u8) -> (u16, u16) {

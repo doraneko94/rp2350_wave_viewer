@@ -17,5 +17,9 @@ name = "plot"
 path = "src/plot.rs"
 
 [[bin]]
-name = "oscillo"
-path = "src/oscillo.rs"
+name = "scope"
+path = "src/scope.rs"
+
+[[bin]]
+name = "plot_bin"
+path = "src/plot_bin.rs"

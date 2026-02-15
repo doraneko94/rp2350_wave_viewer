@@ -1,38 +1,12 @@
-use anyhow::Result;
-use clap::Parser;
-
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-/// ADC sample rate
-const ADC_FS_HZ: f64 = 500_000.0;
+use super::WINDOW_SIZE;
 
-/// Reader flush thresholds
-const READER_FLUSH_LEN: usize = 8192;
-const READER_FLUSH_DT_MS: u64 = 8;
-
-/// GUI defaults / bounds
-const DEFAULT_WINDOW: usize = 4096;
-const MIN_WINDOW: usize = 256;
-const MAX_WINDOW: usize = 32768;
-
-const DEFAULT_DECIMATION: u16 = 0;
-
-#[derive(Parser, Debug)]
-#[command(author, version, about)]
-struct Args {
-    #[arg(long)]
-    port: String,
-
-    #[arg(long, default_value_t = 115200)]
-    baud: u32,
-
-    #[arg(long, default_value_t = DEFAULT_WINDOW)]
-    window: usize,
-}
+use crate::params::ArcParams;
+use crate::viewer::ViewerAxisY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TriggerMode { Auto, Normal, Single }
@@ -50,24 +24,19 @@ struct Trigger {
     holdoff_ms: u64         // 0..200 etc.
 }
 
-struct ViewerApp {
+pub struct ScopeApp {
     rx: Receiver<Vec<u16>>,
-    stop: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
+    params: ArcParams,
 
     samples: VecDeque<u16>,
 
     frames: VecDeque<Vec<u16>>,
 
-    window: usize,
     persistence: usize,
 
-    decimation: Arc<AtomicU16>,
-    decimation_gui: u16,
+    decimation_gui: isize,
 
-    y_min: f32,
-    y_max: f32,
-    auto_scale: bool,
+    y_axis: ViewerAxisY,
 
     trig: Trigger,
     last_triggered_at: Option<Instant>,
@@ -77,35 +46,26 @@ struct ViewerApp {
     t_offset_s: f64,
 }
 
-impl ViewerApp {
-    fn new(
+impl ScopeApp {
+    pub fn new(
         rx: Receiver<Vec<u16>>,
-        stop: Arc<AtomicBool>,
-        paused: Arc<AtomicBool>,
-        decimation: Arc<AtomicU16>,
-        window: usize,
+        params: ArcParams,
+        y_axis: ViewerAxisY
     ) -> Self {
-        let decimation_gui = decimation.load(Ordering::Relaxed);
-        let window = window.clamp(MIN_WINDOW, MAX_WINDOW);
+        let decimation_gui = params.param0.load(Ordering::Relaxed);
 
         Self {
             rx,
-            stop,
-            paused,
-
-            samples: VecDeque::with_capacity(window * 10),
+            params,
+            samples: VecDeque::with_capacity(WINDOW_SIZE * 10),
 
             frames: VecDeque::new(),
 
-            window,
             persistence: 3,
 
-            decimation,
             decimation_gui,
 
-            y_min: 0.0,
-            y_max: 4095.0,
-            auto_scale: false,
+            y_axis,
 
             trig: Trigger {
                 mode: TriggerMode::Auto,
@@ -123,16 +83,17 @@ impl ViewerApp {
     }
 
     fn effective_sample_rate_hz(&self) -> f64 {
-        let d = self.decimation.load(Ordering::Relaxed) as f64;
-        ADC_FS_HZ / (d + 1.0)
+        let d = self.params.param0.load(Ordering::Relaxed) as f64;
+        let speed = self.params.speed.load(Ordering::Relaxed) as f64;
+        speed / (d + 1.0)
     }
 
     fn pretrigger_samples(&self) -> usize {
-        ((self.window as f32) * self.trig.pretrigger_ratio.clamp(0.0, 0.95)) as usize
+        ((WINDOW_SIZE as f32) * self.trig.pretrigger_ratio.clamp(0.0, 0.95)) as usize
     }
 
     fn push_samples(&mut self, chunk: &[u16]) {
-        let keep = (self.window * 8).max(32_768);
+        let keep = (WINDOW_SIZE * 8).max(32_768);
 
         for &v in chunk {
             if self.samples.len() >= keep {
@@ -141,20 +102,7 @@ impl ViewerApp {
             self.samples.push_back(v);
         }
 
-        if self.auto_scale && !self.samples.is_empty() {
-            let mut mn = u16::MAX;
-            let mut mx = 0u16;
-            for &v in &self.samples {
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            let pad = 8.0;
-            self.y_min = (mn as f32 - pad).max(0.0);
-            self.y_max = (mx as f32 + pad).min(4095.0);
-            if (self.y_max - self.y_min) < 1.0 {
-                self.y_max = self.y_min + 1.0;
-            }
-        }
+        self.y_axis.update(&self.samples);
     }
 
     fn within_holdoff(&self) -> bool {
@@ -182,7 +130,7 @@ impl ViewerApp {
         let hi = level + hys;
 
         // Scan window: last ~2*window samples for responsiveness (or whole buffer if smaller)
-        let scan_len = (self.window * 2).min(n - 1);
+        let scan_len = (WINDOW_SIZE * 2).min(n - 1);
         let start = n - 1 - scan_len;
 
         match self.trig.edge {
@@ -222,7 +170,7 @@ impl ViewerApp {
 
     fn capture_frame_at(&mut self, trig_idx: usize) -> bool {
         let n = self.samples.len();
-        if n < self.window { return false; }
+        if n < WINDOW_SIZE { return false; }
 
         let pre = self.pretrigger_samples();
 
@@ -230,10 +178,10 @@ impl ViewerApp {
         let start = trig_idx as isize - pre as isize;
         if start < 0 { return false; }
         let start = start as usize;
-        let end = start + self.window;
+        let end = start + WINDOW_SIZE;
         if end > n { return false; }
 
-        let mut raw = Vec::with_capacity(self.window);
+        let mut raw = Vec::with_capacity(WINDOW_SIZE);
         for i in start..end {
             raw.push(self.samples[i])
         }
@@ -247,7 +195,7 @@ impl ViewerApp {
 
         if self.trig.mode == TriggerMode::Single {
             self.single_armed = false;
-            self.paused.store(true, Ordering::Relaxed);
+            self.params.paused.store(true, Ordering::Relaxed);
         }
 
         true
@@ -255,12 +203,12 @@ impl ViewerApp {
 
     fn capture_latest_window(&mut self) -> bool {
         let n = self.samples.len();
-        if n < self.window {
+        if n < WINDOW_SIZE {
             return false;
         }
-        let start = n - self.window;
+        let start = n - WINDOW_SIZE;
 
-        let mut raw = Vec::with_capacity(self.window);
+        let mut raw = Vec::with_capacity(WINDOW_SIZE);
         for i in start..n {
             raw.push(self.samples[i]);
         }
@@ -308,8 +256,8 @@ impl ViewerApp {
         let n = raw.len();
         let step = ((n - 1) / w_px).max(1); // >=1
 
-        let y0 = self.y_min;
-        let y1 = self.y_max.max(y0 + 1.0);
+        let y0 = self.y_axis.y_min;
+        let y1 = self.y_axis.y_max.max(y0 + 1.0);
         let inv = 1.0 / (y1 - y0);
 
         let dx = rect.width() / ( (n - 1) as f32 );
@@ -350,9 +298,9 @@ impl ViewerApp {
     }
 }
 
-impl eframe::App for ViewerApp {
+impl eframe::App for ScopeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let is_paused = self.paused.load(Ordering::Relaxed);
+        let is_paused = self.params.paused.load(Ordering::Relaxed);
 
         let mut got_data = false;
         if !is_paused {
@@ -371,17 +319,17 @@ impl eframe::App for ViewerApp {
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.auto_scale, "auto scale");
-                if !self.auto_scale {
-                    ui.add(egui::DragValue::new(&mut self.y_min).speed(1.0).prefix("y_min "));
-                    ui.add(egui::DragValue::new(&mut self.y_max).speed(1.0).prefix("y_max "));
+                ui.checkbox(&mut self.y_axis.auto_scale, "auto scale");
+                if !self.y_axis.auto_scale {
+                    ui.add(egui::DragValue::new(&mut self.y_axis.y_min).speed(1.0).prefix("y_min "));
+                    ui.add(egui::DragValue::new(&mut self.y_axis.y_max).speed(1.0).prefix("y_max "));
                 }
 
                 ui.separator();
 
                 let label = if is_paused { "▶ Start" } else { "⏸ Stop" };
                 if ui.button(label).clicked() {
-                    self.paused.store(!is_paused, Ordering::Relaxed);
+                    self.params.paused.store(!is_paused, Ordering::Relaxed);
                 }
                 if ui.button("clear").clicked() {
                     self.samples.clear();
@@ -424,7 +372,7 @@ impl eframe::App for ViewerApp {
                     let armed_label = if self.single_armed { "armed" } else { "re-arm" };
                     if ui.button(armed_label).clicked() {
                         self.single_armed = true;
-                        self.paused.store(false, Ordering::Relaxed);
+                        self.params.paused.store(false, Ordering::Relaxed);
                     }
                 }
 
@@ -439,19 +387,6 @@ impl eframe::App for ViewerApp {
                 ui.label(format!("Fs_eff: {:.1} Hz", self.effective_sample_rate_hz()));
                 ui.separator();
 
-                let old_w = self.window;
-                ui.add(
-                    egui::DragValue::new(&mut self.window)
-                        .speed(1.0)
-                        .range(MIN_WINDOW..=MAX_WINDOW)
-                        .clamp_existing_to_range(true)
-                        .prefix("window "),
-                );
-                if self.window != old_w {
-                    self.frames.clear();
-                    self.samples = VecDeque::with_capacity(self.window * 12);
-                }
-
                 let mut d = self.decimation_gui;
                 let resp = ui.add(
                     egui::DragValue::new(&mut d)
@@ -462,7 +397,7 @@ impl eframe::App for ViewerApp {
                 );
                 if resp.changed() {
                     self.decimation_gui = d;
-                    self.decimation.store(d, Ordering::Relaxed);
+                    self.params.param0.value.store(d, Ordering::Relaxed);
                 }
 
                 ui.separator();
@@ -478,9 +413,9 @@ impl eframe::App for ViewerApp {
             painter.rect_filled(rect, 0.0, egui::Color32::from_gray(10));
 
             // Trigger vertical line at pretrigger location
-            let pre = self.pretrigger_samples().min(self.window.saturating_sub(1));
-            let x_trig = if self.window > 1 {
-                rect.left() + rect.width() * (pre as f32 / (self.window as f32 - 1.0))
+            let pre = self.pretrigger_samples().min(WINDOW_SIZE.saturating_sub(1));
+            let x_trig = if WINDOW_SIZE > 1 {
+                rect.left() + rect.width() * (pre as f32 / (WINDOW_SIZE as f32 - 1.0))
             } else {
                 rect.left()
             };
@@ -490,8 +425,8 @@ impl eframe::App for ViewerApp {
             );
 
             // Trigger level line
-            let y0 = self.y_min;
-            let y1 = self.y_max.max(y0 + 1.0);
+            let y0 = self.y_axis.y_min;
+            let y1 = self.y_axis.y_max.max(y0 + 1.0);
             let yn = ((self.trig.level as f32 - y0) / (y1 - y0)).clamp(0.0, 1.0);
             let y_level = rect.bottom() - yn * rect.height();
             painter.line_segment(
@@ -531,31 +466,6 @@ impl eframe::App for ViewerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.params.stop.store(true, Ordering::Relaxed);
     }
-}
-
-fn main() -> Result<()> {
-    let args = Args::parse();
-
-    let (rx, stop, paused, decimation) = rp2350_wave_viewer::spawn_packed_reader(
-        args.port,
-        args.baud,
-        READER_FLUSH_LEN,
-        Duration::from_millis(READER_FLUSH_DT_MS),
-    )?;
-
-    decimation.store(DEFAULT_DECIMATION, Ordering::Relaxed);
-
-    let native_options = eframe::NativeOptions::default();
-    let app = ViewerApp::new(rx, stop, paused, decimation, args.window);
-
-    eframe::run_native(
-        "RP2350 ADC Scope (Fastest)",
-        native_options,
-        Box::new(|_cc| Ok(Box::new(app))),
-    )
-    .expect("eframe::run_native failed");
-
-    Ok(())
 }
