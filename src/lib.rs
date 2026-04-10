@@ -1,6 +1,7 @@
 pub mod args;
 pub mod data;
 pub mod decode;
+pub mod dsp;
 pub mod filter;
 pub mod params;
 pub mod reader;

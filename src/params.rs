@@ -53,18 +53,28 @@ pub struct Params {
 
     pub param0: Param,
     pub param1: Param,
+    pub param2: Param,
+    pub param3: Param,
+    pub param4: Param,
 }
 
 pub struct ParamsBuilder {
     pub param0: ParamBuilder,
     pub param1: ParamBuilder,
+    pub param2: ParamBuilder,
+    pub param3: ParamBuilder,
+    pub param4: ParamBuilder,
 }
 
 impl ParamsBuilder {
     pub fn new() -> Self {
-        let param0 = ParamBuilder::new();
-        let param1 = ParamBuilder::new();
-        Self { param0, param1 }
+        Self {
+            param0: ParamBuilder::new(),
+            param1: ParamBuilder::new(),
+            param2: ParamBuilder::new(),
+            param3: ParamBuilder::new(),
+            param4: ParamBuilder::new(),
+        }
     }
     pub fn build(&self) -> ArcParams {
         Arc::new(Params {
@@ -75,6 +85,9 @@ impl ParamsBuilder {
 
             param0: self.param0.build(),
             param1: self.param1.build(),
+            param2: self.param2.build(),
+            param3: self.param3.build(),
+            param4: self.param4.build(),
         })
     }
 }

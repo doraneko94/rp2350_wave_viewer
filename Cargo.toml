@@ -10,6 +10,7 @@ eframe = "0.33.3"
 egui = "0.33.3"
 egui_plot = "0.34.0"
 num-traits = "0.2.19"
+rustfft = "6.4.1"
 serialport = "4.8.1"
 
 [[bin]]
@@ -23,3 +24,7 @@ path = "src/scope.rs"
 [[bin]]
 name = "plot_bin"
 path = "src/plot_bin.rs"
+
+[[bin]]
+name = "fft_bin"
+path = "src/fft_bin.rs"

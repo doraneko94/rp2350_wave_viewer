@@ -1,5 +1,6 @@
 pub mod plot;
 pub mod scope;
+pub mod spectrum;
 
 use std::collections::VecDeque;
 
